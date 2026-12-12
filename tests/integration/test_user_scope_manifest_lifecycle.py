@@ -328,8 +328,9 @@ def test_update_refuses_duplicate_local_spellings_before_pre_install(
     assert not (apm_home / "apm.lock.yaml").exists()
 
 
+@pytest.mark.parametrize("shape", ["two-strings", "dev-section", "dict-entry"])
 def test_install_g_refuses_duplicate_local_spellings_before_marketplace_reconcile(
-    tmp_path: Path, apm_binary_path: Path
+    tmp_path: Path, apm_binary_path: Path, shape: str
 ) -> None:
     """#5455: a refused `apm install -g` leaves the user marketplace registry byte-unchanged.
 
@@ -354,7 +355,14 @@ def test_install_g_refuses_duplicate_local_spellings_before_marketplace_reconcil
     local = tmp_path / "local-pkg"
     skill_package_tree(local, "local-pkg")
     spellings = [local.as_posix(), f"{local.as_posix()}/"]
-    _manifest(apm_home, dependencies={"apm": spellings})
+    if shape == "two-strings":
+        _manifest(apm_home, dependencies={"apm": spellings})
+    elif shape == "dev-section":
+        _manifest(
+            apm_home, dependencies={"apm": [spellings[0]]}, devDependencies={"apm": [spellings[1]]}
+        )
+    else:
+        _manifest(apm_home, dependencies={"apm": [{"path": spellings[0]}, spellings[1]]})
 
     result = _step(runner, ("install", "-g"), cwd=cwd, env=env, step="refused", expected=1)
 
@@ -406,3 +414,57 @@ def test_user_scope_dry_runs_refuse_duplicate_local_spellings(
     assert [m.name for m in markers if m.exists()] == [], output(result)
     assert (apm_home / "apm.yml").read_bytes() == manifest_before
     assert not (apm_home / "apm.lock.yaml").exists()
+
+
+def _user_tree(root: Path) -> dict[str, bytes]:
+    return {
+        p.relative_to(root).as_posix(): p.read_bytes()
+        for p in root.rglob("*")
+        if p.is_file() and "cache" not in p.relative_to(root).parts
+    }
+
+
+@pytest.mark.parametrize("duplicated", [False, True], ids=["once", "spelled-twice"])
+@pytest.mark.parametrize(
+    "args", [("lock", "-g"), ("deps", "update", "-g")], ids=["lock", "deps-update"]
+)
+def test_lock_and_deps_update_refuse_duplicate_local_spellings_before_pre_install(
+    tmp_path: Path, apm_binary_path: Path, args: tuple[str, ...], duplicated: bool
+) -> None:
+    """#5455: `apm lock -g` and `apm deps update -g` refuse before the pre-install script.
+
+    The control names the directory once, so the user tier's ``pre-install``
+    script runs; spelled twice, the command exits 1, the script never runs and
+    the user home is unchanged.
+    """
+    world, _pkg, _home, apm_home, runner = _user_world(tmp_path, apm_binary_path)
+    marker = tmp_path / "pre-install.log"
+    hook = {"type": "command", "bash": f"echo ran >> '{marker.as_posix()}'"}
+    local = tmp_path / "local-pkg"
+    skill_package_tree(local, "local-pkg")
+    spellings = [local.as_posix(), f"{local.as_posix()}/"] if duplicated else [local.as_posix()]
+    _manifest(apm_home, lifecycle={"pre-install": [hook]}, dependencies={"apm": spellings})
+    env = {**world.isolated.subprocess_env(), "APM_HOME": str(apm_home), "COLUMNS": "400"}
+    env.pop("CLAUDE_CONFIG_DIR", None)
+    before = _user_tree(apm_home)
+
+    result = _step(
+        runner,
+        args,
+        cwd=world.isolated.work_root,
+        env=env,
+        step="duplicate-local",
+        expected=1 if duplicated else 0,
+    )
+
+    if not duplicated:
+        assert marker.read_text(encoding="utf-8") == "ran\n", output(result)
+        return
+    expected = (
+        "apm.yml declares the same local dependency "
+        f"directory twice: '{spellings[0]}' and '{spellings[1]}'. Remove the duplicate entry "
+        "and re-run."
+    )
+    assert expected in result.stderr.replace("\r\n", "\n"), output(result)
+    assert not marker.exists(), output(result)
+    assert _user_tree(apm_home) == before
