@@ -417,10 +417,13 @@ def test_user_scope_dry_runs_refuse_duplicate_local_spellings(
 
 
 def _user_tree(root: Path) -> dict[str, bytes]:
+    """Every user-home file and its bytes; the lifecycle lock is infrastructure, not a write."""
     return {
         p.relative_to(root).as_posix(): p.read_bytes()
         for p in root.rglob("*")
-        if p.is_file() and "cache" not in p.relative_to(root).parts
+        if p.is_file()
+        and "cache" not in p.relative_to(root).parts
+        and p.relative_to(root).as_posix() != ".apm-lifecycle.lock"
     }
 
 
